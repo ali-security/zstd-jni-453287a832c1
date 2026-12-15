@@ -948,6 +948,148 @@ class ZstdDictSpec extends AnyFlatSpec {
     closeWaitsFor(_.compress(directBuffer(raceInput.take(100))), _.flush())
   }
 
+  "ZstdCompressCtx" should "stay closable after failing to load a closed dict" in {
+    val cdict = new ZstdDictCompress(boundsDict, 1)
+    val closed = new ZstdDictCompress(boundsDict, 1)
+    closed.close()
+    val cctx = new ZstdCompressCtx()
+    cctx.loadDict(cdict)
+    intercept[IllegalStateException] {
+      cctx.loadDict(closed)
+    }
+    // the failed load kept the loaded dictionary
+    val e = intercept[IllegalStateException] {
+      cdict.close()
+    }
+    assert(e.getMessage == "Attempt to close while in use")
+    // the failed load did not leave the context in use: closing it frees it and releases the dictionary
+    cctx.close()
+    cdict.close()
+    val e2 = intercept[IllegalStateException] {
+      cctx.compress(raceInput.take(100))
+    }
+    assert(e2.getMessage == "Compression context is closed")
+  }
+
+  "ZstdDecompressCtx" should "stay closable after failing to load a closed dict" in {
+    val ddict = new ZstdDictDecompress(boundsDict)
+    val closed = new ZstdDictDecompress(boundsDict)
+    closed.close()
+    val dctx = new ZstdDecompressCtx()
+    dctx.loadDict(ddict)
+    intercept[IllegalStateException] {
+      dctx.loadDict(closed)
+    }
+    // the failed load kept the loaded dictionary
+    val e = intercept[IllegalStateException] {
+      ddict.close()
+    }
+    assert(e.getMessage == "Attempt to close while in use")
+    // the failed load did not leave the context in use: closing it frees it and releases the dictionary
+    dctx.close()
+    ddict.close()
+    val e2 = intercept[IllegalStateException] {
+      dctx.decompress(raceCompressed, raceInput.length)
+    }
+    assert(e2.getMessage == "Decompression context is closed")
+  }
+
+  "ZstdCompressCtx" should "stay closable after failing to load a null dict" in {
+    val cctx = new ZstdCompressCtx()
+    try { cctx.loadDict(null: ZstdDictCompress) } catch { case _: NullPointerException => }
+    cctx.close()
+    val e = intercept[IllegalStateException] {
+      cctx.compress(raceInput.take(100))
+    }
+    assert(e.getMessage == "Compression context is closed")
+  }
+
+  "ZstdDecompressCtx" should "stay closable after failing to load a null dict" in {
+    val dctx = new ZstdDecompressCtx()
+    try { dctx.loadDict(null: ZstdDictDecompress) } catch { case _: NullPointerException => }
+    dctx.close()
+    val e = intercept[IllegalStateException] {
+      dctx.decompress(raceCompressed, raceInput.length)
+    }
+    assert(e.getMessage == "Decompression context is closed")
+  }
+
+  "ZstdCompressCtx" should "make a concurrent close wait for the operation in progress" in {
+    val cctx = new ZstdCompressCtx()
+    val stateCtx = new ZstdCompressCtx()
+    var racer: Thread = null
+    var freedState = 0L
+    // createState() runs inside registerSequenceProducer(), while the context is in use
+    cctx.registerSequenceProducer(new SequenceProducer {
+      def getFunctionPointer(): Long = Zstd.getBuiltinSequenceProducer()
+      def createState(): Long = {
+        racer = startBlockedCall(() => cctx.close())
+        stateCtx.getNativePtr()
+      }
+      def freeState(statePointer: Long): Unit = {
+        freedState = statePointer
+      }
+    })
+    racer.join()
+    // the close was not refused, it freed the context once the operation was done
+    assert(freedState == stateCtx.getNativePtr())
+    val e = intercept[IllegalStateException] {
+      cctx.compress(raceInput.take(100))
+    }
+    assert(e.getMessage == "Compression context is closed")
+    stateCtx.close()
+  }
+
+  // Starts `call` while the context is held as by an operation in progress, closes the context
+  // meanwhile, and checks that `call` waited for it and then refused to use the freed context
+  def ctxCallWaitsForClose[C <: Closeable](ctx: C, closedMessage: String, call: C => Any): Unit = {
+    var error: Throwable = null
+    var racer: Thread = null
+    ctx.synchronized {
+      racer = startBlockedCall(() => try { call(ctx) } catch { case e: IllegalStateException => error = e })
+      ctx.close()
+    }
+    racer.join()
+    assert(error != null, "the concurrent call used the closed context")
+    assert(error.getMessage == closedMessage)
+  }
+
+  val concurrentCompressCtxCalls: List[(String, ZstdCompressCtx => Any)] = List(
+    ("setLevel", _.setLevel(3)),
+    ("setWorkers", _.setWorkers(0)),
+    ("setLong", _.setLong(20)),
+    ("loadDict(byte[])", _.loadDict(boundsDict)),
+    ("loadDict(ZstdDictCompress)", cctx => Using.resource(new ZstdDictCompress(boundsDict, 1)) { cdict => cctx.loadDict(cdict) }),
+    ("reset", _.reset()),
+    ("setPledgedSrcSize", _.setPledgedSrcSize(100)),
+    ("getFrameProgression", _.getFrameProgression()),
+    ("compressDirectByteBufferStream", _.compressDirectByteBufferStream(ByteBuffer.allocateDirect(1024), directBuffer(raceInput.take(100)), EndDirective.END)),
+    ("compress(ByteBuffer)", _.compress(directBuffer(raceInput.take(100)))),
+    ("compress(byte[])", _.compress(raceInput.take(100)))
+  )
+
+  for ((name, call) <- concurrentCompressCtxCalls) {
+    "ZstdCompressCtx" should s"make a concurrent $name wait for the context in use and refuse it once closed" in {
+      ctxCallWaitsForClose(new ZstdCompressCtx(), "Compression context is closed", call)
+    }
+  }
+
+  val concurrentDecompressCtxCalls: List[(String, ZstdDecompressCtx => Any)] = List(
+    ("setMagicless", _.setMagicless(false)),
+    ("loadDict(byte[])", _.loadDict(boundsDict)),
+    ("loadDict(ZstdDictDecompress)", dctx => Using.resource(new ZstdDictDecompress(boundsDict)) { ddict => dctx.loadDict(ddict) }),
+    ("reset", _.reset()),
+    ("decompressDirectByteBufferStream", _.decompressDirectByteBufferStream(ByteBuffer.allocateDirect(raceInput.length), directBuffer(raceCompressed))),
+    ("decompress(ByteBuffer)", _.decompress(directBuffer(raceCompressed), raceInput.length)),
+    ("decompress(byte[])", _.decompress(raceCompressed, raceInput.length))
+  )
+
+  for ((name, call) <- concurrentDecompressCtxCalls) {
+    "ZstdDecompressCtx" should s"make a concurrent $name wait for the context in use and refuse it once closed" in {
+      ctxCallWaitsForClose(new ZstdDecompressCtx(), "Decompression context is closed", call)
+    }
+  }
+
   // a direct samples buffer exactly filled with `sampleSize` samples of 1024 bytes
   def directSamples(sampleSize: Int): (ByteBuffer, Array[Int]) = {
     val samples = ByteBuffer.allocateDirect(1024 * sampleSize)
